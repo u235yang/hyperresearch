@@ -284,15 +284,81 @@ def test_install_codex_merges_and_executes_session_start_hook(tmp_vault):
 
 def test_install_codex_uses_relative_sibling_hook_wrapper(tmp_vault):
     install_codex(tmp_vault.root, hpr_path="./08-tools/scripts/hpr.sh")
+    second = install_codex(tmp_vault.root, hpr_path="./08-tools/scripts/hpr.sh")
 
     hooks_path = tmp_vault.root / ".codex" / "hooks.json"
     config = json.loads(hooks_path.read_text(encoding="utf-8"))
     handler = config["hooks"]["SessionStart"][0]["hooks"][0]
 
+    assert second == []
+    assert len(config["hooks"]["SessionStart"]) == 1
     assert handler["command"] == "./08-tools/scripts/hpr-hook.sh"
     assert handler["commandWindows"] == ".\\08-tools\\scripts\\hpr-hook.sh"
     assert str(tmp_vault.root) not in json.dumps(handler)
     assert sys.executable not in json.dumps(handler)
+
+
+def test_install_codex_migrates_legacy_absolute_hook_in_place(tmp_vault):
+    hooks_path = tmp_vault.root / ".codex" / "hooks.json"
+    hooks_path.parent.mkdir(parents=True)
+    user_handler = {
+        "type": "command",
+        "command": "python user-session-start.py",
+        "statusMessage": "User startup",
+    }
+    legacy_handler = {
+        "type": "command",
+        "command": (
+            "/private/tmp/old-worktree/.venv/bin/python "
+            "/private/tmp/old-worktree/.hyperresearch/codex-hook.py"
+        ),
+        "commandWindows": (
+            "C:\\old-worktree\\.venv\\Scripts\\python.exe "
+            "C:\\old-worktree\\.hyperresearch\\codex-hook.py"
+        ),
+        "statusMessage": "Loading HyperResearch vault guidance",
+        "additionalContextLimit": 1200,
+        "userMetadata": "preserve me",
+    }
+    original = {
+        "description": "User hooks",
+        "hooks": {
+            "SessionStart": [
+                {
+                    "matcher": "custom-user-matcher",
+                    "groupMetadata": "preserve group",
+                    "hooks": [user_handler, legacy_handler],
+                },
+                {
+                    "matcher": "resume",
+                    "hooks": [{"type": "command", "command": "python second-user.py"}],
+                },
+            ],
+            "Stop": [{"hooks": [{"type": "command", "command": "python stop.py"}]}],
+        },
+    }
+    hooks_path.write_text(json.dumps(original, indent=2) + "\n", encoding="utf-8")
+
+    first = install_codex(tmp_vault.root, hpr_path="./08-tools/scripts/hpr.sh")
+    after_first = hooks_path.read_bytes()
+    second = install_codex(tmp_vault.root, hpr_path="./08-tools/scripts/hpr.sh")
+
+    assert first
+    assert second == []
+    assert hooks_path.read_bytes() == after_first
+    config = json.loads(after_first)
+    assert config["description"] == "User hooks"
+    assert config["hooks"]["Stop"] == original["hooks"]["Stop"]
+    assert len(config["hooks"]["SessionStart"]) == 2
+    migrated_group = config["hooks"]["SessionStart"][0]
+    assert migrated_group["matcher"] == "custom-user-matcher"
+    assert migrated_group["groupMetadata"] == "preserve group"
+    assert migrated_group["hooks"][0] == user_handler
+    migrated = migrated_group["hooks"][1]
+    assert migrated["command"] == "./08-tools/scripts/hpr-hook.sh"
+    assert migrated["commandWindows"] == ".\\08-tools\\scripts\\hpr-hook.sh"
+    assert migrated["userMetadata"] == "preserve me"
+    assert "/private/tmp/old-worktree" not in json.dumps(config)
 
 
 def test_install_codex_preserves_invalid_user_hook_config(tmp_vault):

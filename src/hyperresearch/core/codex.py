@@ -659,6 +659,34 @@ if __name__ == "__main__":
     main()
 '''
 
+_CODEX_HOOK_STATUS_MESSAGE = "Loading HyperResearch vault guidance"
+
+
+def _is_managed_codex_hook_handler(handler: object) -> bool:
+    """Recognize SessionStart handlers written by this installer.
+
+    Older releases invoked ``.hyperresearch/codex-hook.py`` through an
+    absolute interpreter path. Relocatable installs invoke the sibling
+    ``hpr-hook.sh`` wrapper instead. The stable status message plus one of
+    those command signatures distinguishes both generations from unrelated
+    user handlers without treating an arbitrary command substring as owned.
+    """
+    if not isinstance(handler, dict):
+        return False
+    if handler.get("type") != "command":
+        return False
+    if handler.get("statusMessage") != _CODEX_HOOK_STATUS_MESSAGE:
+        return False
+    command = handler.get("command")
+    if not isinstance(command, str):
+        return False
+    normalized = command.replace("\\", "/")
+    return (
+        "hyperresearch/codex-hook.py" in normalized
+        or normalized == "hpr-hook.sh"
+        or normalized.endswith("/hpr-hook.sh")
+    )
+
 
 def _install_codex_hook(root: Path, hpr_path: str) -> str | None:
     """Install a project-scoped SessionStart hook without replacing user hooks."""
@@ -701,19 +729,32 @@ def _install_codex_hook(root: Path, hpr_path: str) -> str | None:
     else:
         command = hook_command
         command_windows = hook_command.replace("/", "\\")
-    already_installed = any(
-        isinstance(group, dict)
-        and any(
-            isinstance(handler, dict)
-            and "hyperresearch/codex-hook.py" in str(handler.get("command", ""))
-            for handler in group.get("hooks", [])
-            if isinstance(group.get("hooks"), list)
-        )
-        for group in session_start
-    )
 
     config_changed = False
-    if not already_installed:
+    managed_handlers: list[dict[str, object]] = []
+    for group in session_start:
+        if not isinstance(group, dict):
+            continue
+        handlers = group.get("hooks")
+        if not isinstance(handlers, list):
+            continue
+        managed_handlers.extend(
+            handler for handler in handlers if _is_managed_codex_hook_handler(handler)
+        )
+
+    if managed_handlers:
+        # Update in place so group matchers, neighboring user handlers, and
+        # any future handler metadata remain byte-for-byte semantically owned
+        # by their original authors. This also migrates the old absolute-path
+        # handler to a project-relative wrapper on the next install.
+        for handler in managed_handlers:
+            if handler.get("command") != command:
+                handler["command"] = command
+                config_changed = True
+            if handler.get("commandWindows") != command_windows:
+                handler["commandWindows"] = command_windows
+                config_changed = True
+    else:
         session_start.append(
             {
                 "matcher": "startup|resume|clear|compact",
@@ -722,7 +763,7 @@ def _install_codex_hook(root: Path, hpr_path: str) -> str | None:
                         "type": "command",
                         "command": command,
                         "commandWindows": command_windows,
-                        "statusMessage": "Loading HyperResearch vault guidance",
+                        "statusMessage": _CODEX_HOOK_STATUS_MESSAGE,
                         "additionalContextLimit": 1200,
                     }
                 ],
