@@ -164,7 +164,19 @@ Blocked fetches (login walls, bot walls, captchas) are queued, not lost: `$HPR e
 
 ## Subagent spawn contract (applies to every Task call)
 
-When a step skill instructs you to spawn a subagent, the prompt you pass MUST include three pieces near the top:
+When a step skill instructs you to spawn a subagent, the prompt you pass MUST include these pieces near the top:
+
+**Budget preflight is mechanical and happens BEFORE every spawn.** Immediately
+before dispatching N subagents, run `$HPR run spend <vault_tag> --agents N
+--usd <known-estimate> -j`, then immediately run `$HPR run status <vault_tag>
+-j`. Omit `--usd` only when the current host exposes no defensible
+API-equivalent estimate; never invent one. If status is `blocked` with
+`blocked_on: "budget"`, do NOT dispatch any of those subagents: stop and surface
+the budget block to the user. The agent count is reserved before the work
+starts, so do not record it a second time after the agents return. This applies
+to Codex delegations too: the Codex adapter cannot observe or charge spawn cost
+automatically, so the source skill's preflight command is the accounting
+mechanism.
 
 1. **`research_query` — verbatim, block-quoted** from `research/runs/<vault_tag>/query.md`. Do not paraphrase, do not summarize.
 

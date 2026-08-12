@@ -188,6 +188,19 @@ def add_spend(
     notes_written: int = 0,
     agents_spawned: int = 0,
 ) -> dict:
+    deltas = {
+        "estimated_usd": estimated_usd,
+        "sources_fetched": sources_fetched,
+        "notes_written": notes_written,
+        "agents_spawned": agents_spawned,
+    }
+    negative = [name for name, value in deltas.items() if value < 0]
+    if negative:
+        raise RunError(
+            "spend increments must be non-negative "
+            f"(negative: {', '.join(negative)})"
+        )
+
     manifest = load_manifest(vault, vault_tag)
     spend = manifest["spend"]
     spend["estimated_usd"] = round(spend.get("estimated_usd", 0.0) + estimated_usd, 4)
@@ -203,6 +216,37 @@ def add_spend(
         manifest["status"] = "blocked"
         manifest["blocked_on"] = "budget"
     _save(vault, vault_tag, manifest)
+    record_event(
+        vault,
+        vault_tag,
+        {
+            "type": "spend",
+            **deltas,
+            "delta": deltas,
+            "spend": dict(spend),
+            "status": manifest["status"],
+            "blocked_on": manifest.get("blocked_on"),
+        },
+    )
+    return manifest
+
+
+def require_run_unblocked(vault, vault_tag: str) -> dict:
+    """Return the run manifest, rejecting work attached to a blocked run.
+
+    Creation commands call this before network access or filesystem writes so
+    a budget-blocked run cannot quietly keep accumulating sources and notes.
+    Other blocked reasons are also hard stops until the run is explicitly
+    resumed or otherwise unblocked.
+    """
+    manifest = load_manifest(vault, vault_tag)
+    if manifest.get("status") == "blocked":
+        blocked_on = manifest.get("blocked_on") or "an unspecified dependency"
+        raise RunError(f"run '{vault_tag}' is blocked on {blocked_on}")
+    if manifest.get("status") != "running":
+        raise RunError(
+            f"run '{vault_tag}' is {manifest.get('status')}; resume it before creating work"
+        )
     return manifest
 
 

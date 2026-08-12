@@ -263,7 +263,22 @@ def _resolve_executable() -> str:
     return "hyperresearch"
 
 
-def inject_agent_docs(vault_root: Path, platform: str = "claude") -> list[str]:
+def _resolve_hpr_command(hpr_command: str | None = None) -> str:
+    """Resolve and validate the command rendered into agent-facing assets."""
+    command = _resolve_executable() if hpr_command is None else hpr_command.strip()
+    if not command:
+        raise ValueError("--hpr-command must not be empty or whitespace-only")
+    if "\x00" in command:
+        raise ValueError("--hpr-command must not contain NUL bytes")
+    # Use forward slashes because bash on Windows consumes backslashes.
+    return command.replace("\\", "/")
+
+
+def inject_agent_docs(
+    vault_root: Path,
+    platform: str = "claude",
+    hpr_command: str | None = None,
+) -> list[str]:
     """Inject hyperresearch docs for ``claude``, ``codex``, or ``both``.
 
     Existing content outside the marked hyperresearch section is never changed.
@@ -272,9 +287,7 @@ def inject_agent_docs(vault_root: Path, platform: str = "claude") -> list[str]:
     if platform not in {"claude", "codex", "both"}:
         raise ValueError(f"Unknown agent platform: {platform}")
 
-    hpr_path = _resolve_executable()
-    # Use forward slashes — bash on Windows eats backslashes
-    hpr_path = hpr_path.replace("\\", "/")
+    hpr_path = _resolve_hpr_command(hpr_command)
     # No date interpolation here: a `Today is YYYY-MM-DD` line in the
     # cached prefix would bust Claude Code's prompt cache once per day.
     modified: list[str] = []

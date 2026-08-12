@@ -119,15 +119,20 @@ def setup(
 
     from hyperresearch.core.agent_docs import _resolve_executable, inject_agent_docs
     from hyperresearch.core.hooks import install_hooks
-    from hyperresearch.core.vault import Vault, VaultError
+    from hyperresearch.core.vault import IncompleteVaultError, Vault
 
-    # Init vault
+    # Init or open a vault at this exact target. Never reuse an ancestor vault
+    # while writing project integrations into its child.
     try:
-        vault = Vault.discover(root)
-        console.print(f"  [dim]Vault:[/] {vault.root}")
-    except VaultError:
+        vault = Vault.open_local(root)
+    except IncompleteVaultError as exc:
+        console.print(f"  [red]Vault:[/] {exc}")
+        raise typer.Exit(1)
+    if vault is None:
         vault = Vault.init(root, name=vault_name)
         console.print(f"  [green]Vault created:[/] {vault.root}")
+    else:
+        console.print(f"  [dim]Vault:[/] {vault.root}")
 
     # Write config — magic always on when crawl4ai is used
     magic = use_crawl4ai

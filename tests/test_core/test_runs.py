@@ -13,6 +13,7 @@ from hyperresearch.core.runs import (
     init_run,
     list_runs,
     load_manifest,
+    require_run_unblocked,
     resume_position,
     set_step,
     status_summary,
@@ -103,6 +104,36 @@ class TestBudgetGovernor:
         assert m["spend"]["sources_fetched"] == 40
         assert m["status"] == "running"
 
+        events_file = tmp_vault.run_dir("b-000001") / "events.jsonl"
+        events = [json.loads(line) for line in events_file.read_text().splitlines()]
+        assert [event["type"] for event in events] == ["spend", "spend"]
+        assert events[-1]["delta"]["estimated_usd"] == 7.5
+        assert events[-1]["spend"]["sources_fetched"] == 40
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("estimated_usd", -0.01),
+            ("sources_fetched", -1),
+            ("notes_written", -1),
+            ("agents_spawned", -1),
+        ],
+    )
+    def test_negative_spend_increment_rejected(self, tmp_vault, field, value):
+        init_run(tmp_vault, "b-negative")
+
+        with pytest.raises(RunError, match="non-negative"):
+            add_spend(tmp_vault, "b-negative", **{field: value})
+
+        manifest = load_manifest(tmp_vault, "b-negative")
+        assert manifest["spend"] == {
+            "estimated_usd": 0.0,
+            "sources_fetched": 0,
+            "notes_written": 0,
+            "agents_spawned": 0,
+        }
+        assert not (tmp_vault.run_dir("b-negative") / "events.jsonl").exists()
+
     def test_crossing_budget_blocks(self, tmp_vault):
         init_run(tmp_vault, "b-000002", budget_usd=10.0)
         m = add_spend(tmp_vault, "b-000002", estimated_usd=10.0)
@@ -110,6 +141,16 @@ class TestBudgetGovernor:
         assert m["blocked_on"] == "budget"
         summary = status_summary(tmp_vault, "b-000002")
         assert summary["budget_remaining_usd"] == 0.0
+
+    @pytest.mark.parametrize("status", ["paused", "done", "failed", "aborted"])
+    def test_non_running_run_rejects_new_work(self, tmp_vault, status):
+        from hyperresearch.core.runs import set_status
+
+        init_run(tmp_vault, "inactive-run")
+        set_status(tmp_vault, "inactive-run", status)
+
+        with pytest.raises(RunError, match=f"is {status}"):
+            require_run_unblocked(tmp_vault, "inactive-run")
 
     def test_no_budget_never_blocks(self, tmp_vault):
         init_run(tmp_vault, "b-000003")

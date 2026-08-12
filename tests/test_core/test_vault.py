@@ -1,5 +1,6 @@
 """Tests for vault initialization and discovery."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,82 @@ def test_init_custom_dir(tmp_path: Path):
     vault = Vault.init(tmp_path / "kb", name="Custom", research_dir="docs/wiki")
     assert (vault.root / "docs" / "wiki" / "notes").is_dir()
     assert vault.config.research_dir == "docs/wiki"
+    assert vault.research_dir == (vault.root / "docs" / "wiki").resolve()
+
+
+@pytest.mark.parametrize(
+    "research_dir",
+    [
+        "",
+        "   ",
+        "/tmp/outside",
+        "../outside",
+        "inside/../outside",
+        r"inside\..\outside",
+        r"C:\outside",
+        r"C:outside",
+        r"\\server\share\outside",
+    ],
+)
+def test_init_rejects_unconfined_research_dir(tmp_path: Path, research_dir: str):
+    root = tmp_path / "kb"
+
+    with pytest.raises(VaultError, match="research_dir"):
+        Vault.init(root, research_dir=research_dir)
+
+    assert not (root / ".hyperresearch").exists()
+
+
+@pytest.mark.parametrize(
+    "research_dir",
+    [
+        "",
+        "/tmp/outside",
+        "../outside",
+        "inside/../outside",
+        r"C:\outside",
+        r"\\server\share\outside",
+    ],
+)
+def test_research_dir_property_rejects_tampered_config(
+    tmp_path: Path,
+    research_dir: str,
+):
+    vault = Vault.init(tmp_path / "kb")
+    config_text = vault.config_path.read_text(encoding="utf-8")
+    vault.config_path.write_text(
+        config_text.replace(
+            'research_dir = "research"',
+            f"research_dir = {json.dumps(research_dir)}",
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(VaultError, match="research_dir"):
+        _ = Vault(vault.root).research_dir
+
+
+def test_open_local_accepts_empty_metadata_as_fresh_target(tmp_path: Path):
+    root = tmp_path / "kb"
+    (root / ".hyperresearch").mkdir(parents=True)
+
+    assert Vault.open_local(root) is None
+    vault = Vault.init(root)
+
+    assert vault.is_initialized
+
+
+@pytest.mark.parametrize("present", ["config.toml", "hyperresearch.db"])
+def test_open_local_rejects_incomplete_metadata(tmp_path: Path, present: str):
+    root = tmp_path / "kb"
+    metadata = root / ".hyperresearch"
+    metadata.mkdir(parents=True)
+    (metadata / present).write_bytes(b"incomplete")
+
+    with pytest.raises(VaultError, match="Incomplete hyperresearch vault"):
+        Vault.open_local(root)
+
+    assert not Vault(root).is_initialized
 
 
 def test_init_double_init_raises(tmp_path: Path):

@@ -80,6 +80,32 @@ def test_note_new_and_list(vault_dir: Path):
     assert data["count"] >= 1
 
 
+def test_note_new_charges_run_and_blocked_run_prevents_creation(vault_dir: Path):
+    os.chdir(vault_dir)
+    assert runner.invoke(app, ["run", "init", "notes-run", "--budget", "1", "--json"]).exit_code == 0
+
+    result = runner.invoke(
+        app,
+        ["note", "new", "Counted Note", "--run-tag", "notes-run", "--json"],
+    )
+    assert result.exit_code == 0
+
+    status = runner.invoke(app, ["run", "status", "notes-run", "--json"])
+    spend = json.loads(status.output)["data"]["spend"]
+    assert spend["notes_written"] == 1
+
+    assert runner.invoke(
+        app, ["run", "spend", "notes-run", "--usd", "1", "--json"]
+    ).exit_code == 0
+    blocked = runner.invoke(
+        app,
+        ["note", "new", "Must Not Exist", "--run-tag", "notes-run", "--json"],
+    )
+    assert blocked.exit_code == 1
+    assert json.loads(blocked.output)["error_code"] == "RUN_BLOCKED"
+    assert not (vault_dir / "research" / "notes" / "must-not-exist.md").exists()
+
+
 def test_note_show(vault_dir: Path):
     os.chdir(vault_dir)
     runner.invoke(app, ["note", "new", "Show Me", "--tag", "demo"])

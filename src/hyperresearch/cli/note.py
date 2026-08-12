@@ -15,6 +15,7 @@ app = typer.Typer()
 @app.command("new")
 def note_new(
     title: str = typer.Argument(..., help="Note title"),
+    run_tag: str | None = typer.Option(None, "--run-tag", help="Run to charge for the newly created note"),
     body_text: str | None = typer.Option(None, "--body", "-b", help="Note body content (markdown)"),
     body_file: str | None = typer.Option(None, "--body-file", "-B", help="Read body from file path"),
     body_stdin: bool = typer.Option(False, "--body-stdin", help="Read body from stdin"),
@@ -65,6 +66,19 @@ def note_new(
             raise typer.Exit(1)
 
     vault = Vault.discover()
+
+    if run_tag:
+        from hyperresearch.core.runs import RunError, require_run_unblocked
+
+        try:
+            require_run_unblocked(vault, run_tag)
+        except RunError as e:
+            if json_output:
+                output(error(str(e), "RUN_BLOCKED"), json_mode=True)
+            else:
+                console.print(f"[red]Run blocked:[/] {e}")
+            raise typer.Exit(1)
+
     vault.auto_sync()
 
     # Determine body content
@@ -131,6 +145,11 @@ def note_new(
     from hyperresearch.core.note import read_note
     note = read_note(path, vault.root)
     nid = note.meta.id
+
+    if run_tag:
+        from hyperresearch.core.runs import add_spend
+
+        add_spend(vault, run_tag, notes_written=1)
 
     rel = path.relative_to(vault.root).as_posix()
 
@@ -664,5 +683,3 @@ def note_rm(
         if removed_assets:
             msg += f"\n  assets: {len(removed_assets)} file(s)"
         console.print(msg)
-
-

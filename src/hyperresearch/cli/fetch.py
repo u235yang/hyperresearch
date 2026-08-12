@@ -201,6 +201,7 @@ def _detect_content_type(url: str, raw_content_type: str | None = None) -> str:
 @app.command("fetch")
 def fetch(
     url: str = typer.Argument(..., help="URL to fetch and save as a note"),
+    run_tag: str | None = typer.Option(None, "--run-tag", help="Run to charge for a newly created source/note"),
     tags: list[str] = typer.Option([], "--tag", "-t", help="Tags (repeatable)"),
     title: str | None = typer.Option(None, "--title", help="Override title"),
     parent: str | None = typer.Option(None, "--parent", "-p", help="Parent topic"),
@@ -238,6 +239,18 @@ def fetch(
         else:
             console.print(f"[red]Error:[/] {e}")
         raise typer.Exit(1)
+
+    if run_tag:
+        from hyperresearch.core.runs import RunError, require_run_unblocked
+
+        try:
+            require_run_unblocked(vault, run_tag)
+        except RunError as e:
+            if json_output:
+                output(error(str(e), "RUN_BLOCKED"), json_mode=True)
+            else:
+                console.print(f"[red]Run blocked:[/] {e}")
+            raise typer.Exit(1)
 
     vault.auto_sync()
     conn = vault.db
@@ -535,10 +548,12 @@ def fetch(
     # notes row but no sources row. With IGNORE the second INSERT is a
     # no-op and we detect the race by re-selecting the row afterward.
     content_hash = hashlib.sha256(result.content.encode("utf-8")).hexdigest()[:16]
-    conn.execute(
-        """INSERT OR IGNORE INTO sources (url, note_id, domain, fetched_at, provider, content_hash)
-           VALUES (?, ?, ?, ?, ?, ?)""",
-        (url, note_id, domain, result.fetched_at.isoformat(), prov.name, content_hash),
+    source_inserted = bool(
+        conn.execute(
+            """INSERT OR IGNORE INTO sources (url, note_id, domain, fetched_at, provider, content_hash)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (url, note_id, domain, result.fetched_at.isoformat(), prov.name, content_hash),
+        ).rowcount
     )
     conn.commit()
 
@@ -579,6 +594,11 @@ def fetch(
         ).fetchone()
         if winner_path_row:
             note_path = vault.root / winner_path_row["path"]
+
+    if run_tag and source_inserted:
+        from hyperresearch.core.runs import add_spend
+
+        add_spend(vault, run_tag, sources_fetched=1, notes_written=1)
 
     # Save assets (screenshot + images) — only when requested
     saved_assets: list[dict] = []

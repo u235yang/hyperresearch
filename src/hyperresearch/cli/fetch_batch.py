@@ -15,6 +15,7 @@ from hyperresearch.models.output import error, success
 def fetch_batch(
     urls: list[str] = typer.Argument(None, help="URLs to fetch"),
     stdin: bool = typer.Option(False, "--stdin", help="Read URLs from stdin (one per line)"),
+    run_tag: str | None = typer.Option(None, "--run-tag", help="Run to charge for newly created sources/notes"),
     tags: list[str] = typer.Option([], "--tag", "-t", help="Tags for all notes"),
     parent: str | None = typer.Option(None, "--parent", "-p", help="Parent topic"),
     provider_name: str | None = typer.Option(None, "--provider", help="Web provider override"),
@@ -58,6 +59,18 @@ def fetch_batch(
         else:
             console.print(f"[red]Error:[/] {e}")
         raise typer.Exit(1)
+
+    if run_tag:
+        from hyperresearch.core.runs import RunError, require_run_unblocked
+
+        try:
+            require_run_unblocked(vault, run_tag)
+        except RunError as e:
+            if json_output:
+                output(error(str(e), "RUN_BLOCKED"), json_mode=True)
+            else:
+                console.print(f"[red]Run blocked:[/] {e}")
+            raise typer.Exit(1)
 
     vault.auto_sync()
     conn = vault.db
@@ -270,11 +283,18 @@ def fetch_batch(
     created_notes = []
     for note_path, url, result, domain, content_hash, oa_location, rescue_reason in note_files:
         note_id = note_path.stem
-        conn.execute(
-            """INSERT OR IGNORE INTO sources (url, note_id, domain, fetched_at, provider, content_hash)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (url, note_id, domain, result.fetched_at.isoformat(), prov.name, content_hash),
+        inserted = bool(
+            conn.execute(
+                """INSERT OR IGNORE INTO sources (url, note_id, domain, fetched_at, provider, content_hash)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (url, note_id, domain, result.fetched_at.isoformat(), prov.name, content_hash),
+            ).rowcount
         )
+
+        # A concurrent fetch can win after the initial duplicate check. Only
+        # the command that actually creates the source row gets run credit.
+        if not inserted:
+            continue
 
         # Save assets if requested
         if save_assets:
@@ -307,6 +327,16 @@ def fetch_batch(
         created_notes.append(entry)
 
     conn.commit()
+
+    if run_tag and created_notes:
+        from hyperresearch.core.runs import add_spend
+
+        add_spend(
+            vault,
+            run_tag,
+            sources_fetched=len(created_notes),
+            notes_written=len(created_notes),
+        )
 
     # Phase 4: Auto-link across all new notes
     if created_notes:

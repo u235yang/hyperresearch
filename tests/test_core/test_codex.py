@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+
+import pytest
 
 from hyperresearch.core.agent_docs import (
     HYPERRESEARCH_SECTION_MARKER,
     detect_agent_platform,
     inject_agent_docs,
 )
-from hyperresearch.core.codex import install_codex
+from hyperresearch.core.codex import (
+    CodexAssetConflictError,
+    install_codex,
+    install_codex_step_skills,
+)
 from hyperresearch.core.hooks import _HYPERRESEARCH_STEP_SKILLS
 from hyperresearch.core.vault import Vault
 
@@ -42,6 +49,21 @@ def test_codex_agent_docs_preserve_user_content_and_are_idempotent(tmp_path: Pat
     assert second == []
     assert content.startswith("# User rules\n\nKeep this.")
     assert content.count(HYPERRESEARCH_SECTION_MARKER) == 1
+
+
+def test_agent_docs_render_explicit_hpr_command(tmp_path: Path):
+    inject_agent_docs(
+        tmp_path,
+        platform="both",
+        hpr_command="./08-tools/scripts/hpr.sh",
+    )
+
+    assert "`./08-tools/scripts/hpr.sh search" in (tmp_path / "CLAUDE.md").read_text(
+        encoding="utf-8"
+    )
+    assert "`./08-tools/scripts/hpr.sh search" in (tmp_path / "AGENTS.md").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_unrelated_agents_md_does_not_enable_codex(tmp_vault):
@@ -99,6 +121,93 @@ def test_install_codex_writes_native_skill_layout(tmp_vault):
         text = skill_file.read_text(encoding="utf-8")
         for phrase in forbidden:
             assert phrase not in text, f"{phrase!r} remains in {skill_file}"
+
+
+def test_install_codex_binds_explicit_command_in_every_skill(tmp_vault):
+    command = "./08-tools/scripts/hpr.sh"
+    install_codex(tmp_vault.root, hpr_path=command)
+
+    skill_files = sorted((tmp_vault.root / ".agents" / "skills").glob("*/SKILL.md"))
+    assert len(skill_files) == len(_HYPERRESEARCH_STEP_SKILLS) + 1
+    bare_command = re.compile(
+        r"(?<![\w./$-])(?:hyperresearch|hpr)\s+"
+        r"(?:archive-run|citecheck|claims|escalation|fetch|graph|init|install|"
+        r"levers|lint|note|profile|run|search|sources|vault-tag)\b"
+    )
+    for skill_file in skill_files:
+        text = skill_file.read_text(encoding="utf-8")
+        assert f"hpr_command: {command}" in text, skill_file
+        assert "$HPR" not in text, skill_file
+        assert bare_command.search(text) is None, skill_file
+
+    entry = (tmp_vault.root / ".agents" / "skills" / "hyperresearch" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "The Codex entry skill is invoked as `$hyperresearch`." in entry
+    assert "neither grants extra access nor\nmechanically removes capabilities" in entry
+    assert "request approval through the host" in entry
+
+
+def test_install_codex_preserves_shell_ready_multiword_command(tmp_vault):
+    command = "python -m hyperresearch"
+    install_codex(tmp_vault.root, hpr_path=command)
+
+    entry = (tmp_vault.root / ".agents" / "skills" / "hyperresearch" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert f"hpr_command: {command}" in entry
+    assert f"`{command} init . --platform codex --json`" in entry
+    assert "'python -m hyperresearch'" not in entry
+
+
+@pytest.mark.parametrize(
+    "skill_name",
+    ("hyperresearch", _HYPERRESEARCH_STEP_SKILLS[0]),
+)
+def test_install_codex_fails_closed_on_unowned_expected_skill(tmp_vault, skill_name: str):
+    skill_dir = tmp_vault.root / ".agents" / "skills" / skill_name
+    skill_dir.mkdir(parents=True)
+    skill_file = skill_dir / "SKILL.md"
+    extra_file = skill_dir / "user-notes.txt"
+    skill_file.write_bytes(b"user-authored skill\n")
+    extra_file.write_bytes(b"do not touch\x00these bytes\n")
+
+    with pytest.raises(
+        CodexAssetConflictError,
+        match=r"CODEX_ASSET_CONFLICT:.*" + skill_name,
+    ):
+        install_codex(tmp_vault.root, hpr_path="./08-tools/scripts/hpr.sh")
+
+    assert skill_file.read_bytes() == b"user-authored skill\n"
+    assert extra_file.read_bytes() == b"do not touch\x00these bytes\n"
+    assert not (tmp_vault.root / ".codex").exists()
+    if skill_name != "hyperresearch":
+        assert not (tmp_vault.root / ".agents" / "skills" / "hyperresearch").exists()
+
+
+def test_install_codex_prunes_only_owned_stale_skill_dirs(tmp_vault):
+    command = "./08-tools/scripts/hpr.sh"
+    install_codex(tmp_vault.root, hpr_path=command)
+    skills_root = tmp_vault.root / ".agents" / "skills"
+
+    user_stale = skills_root / "hyperresearch-999-user"
+    user_stale.mkdir()
+    (user_stale / "SKILL.md").write_bytes(b"user skill\n")
+    (user_stale / "keep.bin").write_bytes(b"\x00user-extra\xff")
+
+    owned_stale = skills_root / "hyperresearch-999-retired"
+    owned_stale.mkdir()
+    marker_name = ".hyperresearch-owned"
+    marker_bytes = (skills_root / _HYPERRESEARCH_STEP_SKILLS[0] / marker_name).read_bytes()
+    (owned_stale / marker_name).write_bytes(marker_bytes)
+    (owned_stale / "SKILL.md").write_text("retired generated skill\n", encoding="utf-8")
+
+    result = install_codex_step_skills(tmp_vault.root, hpr_path=command)
+
+    assert result is not None and "hyperresearch-999-retired" in result
+    assert not owned_stale.exists()
+    assert (user_stale / "SKILL.md").read_bytes() == b"user skill\n"
+    assert (user_stale / "keep.bin").read_bytes() == b"\x00user-extra\xff"
 
 
 def test_install_codex_writes_reusable_role_prompts(tmp_vault):

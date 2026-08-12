@@ -23,6 +23,11 @@ def init(
         "--platform",
         help="Agent instruction file to create: claude, codex, or both.",
     ),
+    hpr_command: str | None = typer.Option(
+        None,
+        "--hpr-command",
+        help="Command agents should use to invoke hyperresearch (may include arguments).",
+    ),
 ) -> None:
     """Initialize a new hyperresearch vault and agent instructions."""
     from hyperresearch.core.vault import Vault, VaultError
@@ -36,6 +41,7 @@ def init(
             name=name,
             research_dir=research_dir,
             agent_platform=platform,
+            hpr_command=hpr_command,
         )
         data = {"vault_path": str(vault.root), "name": name, "platform": platform}
         if json_output:

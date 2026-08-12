@@ -47,6 +47,9 @@ For Codex, select the Codex adapter:
 hyperresearch install --platform codex
 ```
 
+Then invoke the installed Codex skill as `$hyperresearch <anything>` (Codex
+uses `$skill-name`; `/hyperresearch` is the Claude Code trigger).
+
 This creates `AGENTS.md`, installs the router and step skills under
 `.agents/skills/`, registers 16 native specialist agents under `.codex/agents/`,
 and adds a project-scoped SessionStart hook that restores vault guidance after
@@ -75,8 +78,12 @@ Platform selection is additive and never removes another integration:
 The research workflow and artifact contracts are shared across platforms.
 Enforcement differs at one boundary: Claude Code's registered agents can use
 per-agent tool allowlists, while Codex subagents inherit the parent sandbox.
-The Codex role prompts therefore preserve the patcher/polish tool boundaries as
-explicit instructions rather than claiming an equivalent mechanical allowlist.
+The Codex role prompts therefore preserve the patcher/polish boundaries as
+behavioral instructions rather than claiming an equivalent mechanical
+allowlist. They cannot grant extra access or mechanically remove capabilities:
+the live parent-task permissions, sandbox, and approval requirements remain in
+force, and blocked actions must stop for approval or be reported rather than
+bypassed.
 Read-heavy and high-volume Codex roles default to GPT-5.6 Terra; synthesis,
 critique, and surgical-editing roles default to GPT-5.6 Sol. These are
 role-preserving Codex defaults, not literal translations of Anthropic model

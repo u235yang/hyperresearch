@@ -35,6 +35,16 @@ def install(
         "--platform",
         help="Agent platform integration to install: claude, codex, or both.",
     ),
+    skip_browser_setup: bool = typer.Option(
+        False,
+        "--skip-browser-setup",
+        help="Do not detect, install, or configure a browser provider.",
+    ),
+    hpr_command: str | None = typer.Option(
+        None,
+        "--hpr-command",
+        help="Command agents should use to invoke hyperresearch (may include arguments).",
+    ),
 ) -> None:
     """Install hyperresearch and its Claude Code and/or Codex integration."""
     import sys
@@ -46,7 +56,7 @@ def install(
         install_hooks,
     )
     from hyperresearch.core.profiles import ProfileError
-    from hyperresearch.core.vault import Vault, VaultError
+    from hyperresearch.core.vault import IncompleteVaultError, Vault, VaultError
 
     platform = platform.lower()
     if platform not in {"claude", "codex", "both"}:
@@ -55,6 +65,19 @@ def install(
             output(error(message, "UNKNOWN_PLATFORM"), json_mode=True)
         else:
             console.print(f"[red]Error:[/] {message}")
+        raise typer.Exit(1)
+
+    # Resolve explicit command overrides before any installation writes. This
+    # same value must reach docs, hooks, skills, and custom-agent prompts.
+    from hyperresearch.core.agent_docs import _resolve_hpr_command
+
+    try:
+        resolved_hpr_command = _resolve_hpr_command(hpr_command)
+    except ValueError as e:
+        if json_output:
+            output(error(str(e), "INVALID_HPR_COMMAND"), json_mode=True)
+        else:
+            console.print(f"[red]Error:[/] {e}")
         raise typer.Exit(1)
 
     # No explicit --profile → use the gear persisted by `hpr profile use`
@@ -100,7 +123,10 @@ def install(
         if platform in {"codex", "both"}:
             from hyperresearch.core.codex import install_codex_step_skills
 
-            result = install_codex_step_skills(target)
+            result = install_codex_step_skills(
+                target,
+                hpr_path=resolved_hpr_command,
+            )
             if result:
                 results.append(result)
         if json_output:
@@ -132,9 +158,7 @@ def install(
     # prompts. No vault, project instruction file, or step skills. Step skills
     # install per-project, lazily, when the entry skill bootstraps there.
     if global_install:
-        from hyperresearch.core.agent_docs import _resolve_executable
-
-        hpr_path = _resolve_executable()
+        hpr_path = resolved_hpr_command
         home = Path.home()
         global_profile = profile if profile is not None else "full"
         _check_profile(global_profile, None)
@@ -189,19 +213,38 @@ def install(
     # First-time install in an interactive terminal → run the setup TUI instead
     is_new = not (root / ".hyperresearch").exists()
     is_interactive = not json_output and sys.stdin.isatty()
-    if is_new and is_interactive and platform == "claude":
+    if (
+        is_new
+        and is_interactive
+        and platform == "claude"
+        and hpr_command is None
+        and not skip_browser_setup
+    ):
         from hyperresearch.cli.setup import setup
 
         setup(path=path, json_output=False)
         return
 
-    # Step 1: Init vault (skip if already exists)
+    # Step 1: Open only a complete vault at the exact target, or initialize a
+    # fresh one there. Never walk upward: doing so can mutate a parent vault's
+    # database/config while installing generated assets into its child.
     try:
-        vault = Vault.discover(root)
-        vault_action = "existing"
-    except VaultError:
+        vault = Vault.open_local(root)
+    except IncompleteVaultError as e:
+        if json_output:
+            output(error(str(e), "INCOMPLETE_VAULT"), json_mode=True)
+        else:
+            console.print(f"[red]Error:[/] {e}")
+        raise typer.Exit(1)
+
+    if vault is None:
         try:
-            vault = Vault.init(root, name=name, agent_platform=platform)
+            vault = Vault.init(
+                root,
+                name=name,
+                agent_platform=platform,
+                hpr_command=resolved_hpr_command,
+            )
             vault_action = "created"
         except VaultError as e:
             if json_output:
@@ -209,14 +252,20 @@ def install(
             else:
                 console.print(f"[red]Error:[/] {e}")
             raise typer.Exit(1)
+    else:
+        vault_action = "existing"
 
     # Step 2: Resolve the hyperresearch executable path
-    from hyperresearch.core.agent_docs import _resolve_executable, inject_agent_docs
+    from hyperresearch.core.agent_docs import inject_agent_docs
 
-    hpr_path = _resolve_executable()
+    hpr_path = resolved_hpr_command
 
     # Step 3: Re-inject the selected platform instruction file(s).
-    doc_actions = inject_agent_docs(root, platform=platform)
+    doc_actions = inject_agent_docs(
+        root,
+        platform=platform,
+        hpr_command=hpr_path,
+    )
 
     # Step 4: Install Claude Code hook + skills + subagents (rendered from the
     # gear profile — explicit --profile, else the gear persisted in config)
@@ -233,7 +282,7 @@ def install(
         hook_actions.extend(install_codex(root, hpr_path=hpr_path, profile=project_profile))
 
     # Step 3: Auto-configure crawl4ai if installed
-    crawl4ai_status = _setup_crawl4ai(vault)
+    crawl4ai_status = "skipped" if skip_browser_setup else _setup_crawl4ai(vault)
 
     # Step 5: Report
     data = {
@@ -274,6 +323,8 @@ def install(
                 "[dim]crawl4ai:[/] not installed. "
                 "For local headless browsing: pip install hyperresearch[crawl4ai]"
             )
+        elif crawl4ai_status == "skipped":
+            console.print("[dim]crawl4ai:[/] browser setup skipped; provider unchanged")
 
         console.print(
             "\n[bold]Ready.[/] Agents will now check the research base before web searches."

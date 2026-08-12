@@ -179,10 +179,85 @@ under `.agents/skills/hyperresearch/references/agents/`; read that reference
 before using a generic subagent fallback. If delegation is unavailable, execute
 the role locally while preserving its input, output, and behavioral boundary.
 
-Codex subagents inherit the parent turn's live permission mode. Behavioral
-boundaries in role prompts are therefore required contracts, not claims of a
-mechanically narrower sandbox.
+The Codex entry skill is invoked as `$hyperresearch`.
+
+Codex subagents use the live permissions, sandbox, and approval requirements
+provided by their parent task. A role prompt neither grants extra access nor
+mechanically removes capabilities. Its behavioral boundaries remain required
+contracts; user instructions and host-enforced permissions always take
+precedence. If a required action is not permitted, stop and report the blocker
+or request approval through the host instead of bypassing that boundary.
 """
+
+_CODEX_SKILL_COMMAND_PREAMBLE = """
+## Bound HyperResearch CLI command
+
+```text
+hpr_command: {hpr_command}
+```
+
+Use that exact shell-ready command for every HyperResearch CLI invocation in
+this skill. Do not substitute an environment variable or a bare executable
+name.
+"""
+
+# A sidecar is deliberately independent of generated prompt text. It lets an
+# install distinguish a directory HyperResearch owns from a user-authored
+# skill with the same (or a stale) name without guessing from prose.
+_CODEX_SKILL_OWNERSHIP_MARKER = ".hyperresearch-owned"
+_CODEX_SKILL_OWNERSHIP_VALUE = "hyperresearch-codex-skill-v1\n"
+
+
+class CodexAssetConflictError(RuntimeError):
+    """Raised when a generated Codex skill would overwrite user-owned data."""
+
+
+_HPR_SUBCOMMANDS: tuple[str, ...] = (
+    "archive-run",
+    "assets",
+    "batch",
+    "citecheck",
+    "claims",
+    "config",
+    "dedup",
+    "embed",
+    "escalation",
+    "export",
+    "fetch",
+    "fetch-batch",
+    "git",
+    "graph",
+    "import",
+    "index",
+    "init",
+    "install",
+    "levers",
+    "link",
+    "lint",
+    "mcp",
+    "note",
+    "profile",
+    "repair",
+    "research",
+    "run",
+    "search",
+    "serve",
+    "setup",
+    "show",
+    "sources",
+    "status",
+    "sync",
+    "tag",
+    "tags",
+    "topic",
+    "vault-tag",
+    "watch",
+)
+_BARE_HPR_COMMAND_RE = re.compile(
+    r"(?<![\w./$-])(?:hyperresearch|hpr)(?=\s+(?:"
+    + "|".join(re.escape(command) for command in _HPR_SUBCOMMANDS)
+    + r")\b)"
+)
 
 _CODEX_BROWSER_SETUP = """## Setup (once per session)
 
@@ -206,7 +281,7 @@ def _strip_frontmatter(content: str) -> str:
     return content[end + 5 :] if end >= 0 else content
 
 
-def _codexify(content: str) -> str:
+def _codexify(content: str, *, hpr_command: str | None = None) -> str:
     """Translate Claude-only orchestration vocabulary to Codex conventions."""
     content = content.replace(".claude/skills", ".agents/skills")
     content = content.replace("Claude Code", "Codex")
@@ -245,7 +320,8 @@ def _codexify(content: str) -> str:
     content = content.replace("Do NOT call Edit directly on", "Do NOT edit")
     content = content.replace("Calling Edit directly", "Editing the report directly")
     content = content.replace(
-        "You have Write and Edit access", "You have file-creation and editing access"
+        "You have Write and Edit access",
+        "When the live permission mode allows it, use file-creation and editing tools",
     )
     content = content.replace("it cannot Write", "it must not create files")
     content = content.replace("you cannot Write", "you must not create files")
@@ -280,6 +356,26 @@ def _codexify(content: str) -> str:
         "hyperresearch install --steps-only . --json",
         "hyperresearch install --steps-only . --platform codex --json",
     )
+    # Claude exposes the entry skill as a slash command; Codex skills use the
+    # dollar-prefixed invocation. Avoid matching repository paths such as
+    # `.agents/skills/hyperresearch`.
+    content = re.sub(
+        r"(?<![\w.])/hyperresearch\b(?![/.-])",
+        "$hyperresearch",
+        content,
+    )
+
+    command_preamble = ""
+    if hpr_command is not None:
+        # `hpr_command` is already the shell-ready command selected by the
+        # installer and may intentionally contain arguments. Re-quoting the
+        # whole value would turn e.g. `python -m hyperresearch` into one bogus
+        # executable name. Replace source-level bare invocations first so the
+        # command's own words are never recursively rewritten.
+        shell_command = hpr_command.replace("\\", "/")
+        content = _BARE_HPR_COMMAND_RE.sub(shell_command, content)
+        content = content.replace("$HPR", shell_command)
+        command_preamble = _CODEX_SKILL_COMMAND_PREAMBLE.format(hpr_command=shell_command)
 
     content = re.sub(
         r'`?Skill\(skill: "([^"]+)"\)`?',
@@ -316,9 +412,11 @@ def _codexify(content: str) -> str:
     end = content.find(marker, 4) if content.startswith("---\n") else -1
     if end >= 0:
         insert_at = end + len(marker)
-        content = content[:insert_at] + _CODEX_PREAMBLE + "\n" + content[insert_at:]
+        content = (
+            content[:insert_at] + _CODEX_PREAMBLE + command_preamble + "\n" + content[insert_at:]
+        )
     else:
-        content = _CODEX_PREAMBLE.lstrip() + "\n" + content
+        content = _CODEX_PREAMBLE.lstrip() + command_preamble + "\n" + content
     return content
 
 
@@ -328,6 +426,44 @@ def _write_if_changed(path: Path, content: str) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     return True
+
+
+def _is_owned_skill_dir(path: Path) -> bool:
+    """Return whether ``path`` has the exact Codex skill ownership sidecar."""
+    if path.is_symlink() or not path.is_dir():
+        return False
+    marker = path / _CODEX_SKILL_OWNERSHIP_MARKER
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        return marker.read_text(encoding="utf-8") == _CODEX_SKILL_OWNERSHIP_VALUE
+    except OSError:
+        return False
+
+
+def _preflight_skill_dirs(root: Path, skill_names: tuple[str, ...]) -> None:
+    """Fail before writing anything if an expected skill is not ours."""
+    skills_root = root / ".agents" / "skills"
+    for skill_name in skill_names:
+        skill_dir = skills_root / skill_name
+        if not (skill_dir.exists() or skill_dir.is_symlink()):
+            continue
+        if _is_owned_skill_dir(skill_dir):
+            continue
+        raise CodexAssetConflictError(
+            "CODEX_ASSET_CONFLICT: refusing to overwrite an unowned Codex "
+            f"skill directory: {skill_dir}"
+        )
+
+
+def _write_managed_skill(skill_dir: Path, content: str) -> bool:
+    """Write one preflighted skill and stamp its stable ownership sidecar."""
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    _write_if_changed(
+        skill_dir / _CODEX_SKILL_OWNERSHIP_MARKER,
+        _CODEX_SKILL_OWNERSHIP_VALUE,
+    )
+    return _write_if_changed(skill_dir / "SKILL.md", content)
 
 
 def _render_role(spec: _RoleSpec, hpr_path: str) -> str:
@@ -340,36 +476,43 @@ def _render_role(spec: _RoleSpec, hpr_path: str) -> str:
     return _codexify(_strip_frontmatter(hooks._render_installed(content)))
 
 
-def _render_skill(source_name: str) -> str | None:
+def _render_skill(source_name: str, hpr_path: str) -> str | None:
     content = hooks._read_skill_source(source_name)
     if content is None:
         return None
-    return _codexify(hooks._render_installed(content))
+    return _codexify(hooks._render_installed(content), hpr_command=hpr_path)
 
 
-def _install_entry_skill(root: Path) -> str | None:
-    content = _render_skill("hyperresearch.md")
+def _install_entry_skill(root: Path, hpr_path: str) -> str | None:
+    content = _render_skill("hyperresearch.md", hpr_path)
     if content is None:
         return None
-    path = root / ".agents" / "skills" / "hyperresearch" / "SKILL.md"
-    if not _write_if_changed(path, content):
+    skill_dir = root / ".agents" / "skills" / "hyperresearch"
+    if not _write_managed_skill(skill_dir, content):
         return None
     return "Codex: .agents/skills/hyperresearch/SKILL.md"
 
 
-def install_codex_step_skills(root: Path) -> str | None:
+def install_codex_step_skills(
+    root: Path,
+    hpr_path: str = "hyperresearch",
+    *,
+    _preflight: bool = True,
+) -> str | None:
     """Install the pipeline step skills under the Codex project skill root."""
     skills_root = root / ".agents" / "skills"
     expected = set(hooks._HYPERRESEARCH_STEP_SKILLS)
     installed: list[str] = []
     pruned: list[str] = []
 
+    if _preflight:
+        _preflight_skill_dirs(root, tuple(hooks._HYPERRESEARCH_STEP_SKILLS))
+
     for skill_name in hooks._HYPERRESEARCH_STEP_SKILLS:
-        content = _render_skill(f"{skill_name}.md")
+        content = _render_skill(f"{skill_name}.md", hpr_path)
         if content is None:
             continue
-        path = skills_root / skill_name / "SKILL.md"
-        if _write_if_changed(path, content):
+        if _write_managed_skill(skills_root / skill_name, content):
             installed.append(skill_name)
 
     if skills_root.exists():
@@ -380,6 +523,8 @@ def install_codex_step_skills(root: Path) -> str | None:
                 and child.name not in expected
             )
             if not stale:
+                continue
+            if not _is_owned_skill_dir(child):
                 continue
             import shutil
 
@@ -588,16 +733,30 @@ def install_codex(
     include_project_hook: bool = True,
 ) -> list[str]:
     """Install Codex skills, custom agents, and optional project hook."""
+    expected_skills = ("hyperresearch",)
+    if include_steps:
+        expected_skills += tuple(hooks._HYPERRESEARCH_STEP_SKILLS)
+    # Preflight the complete expected skill set before rendering or writing any
+    # asset. One user-owned collision therefore cannot leave a partial install.
+    _preflight_skill_dirs(root, expected_skills)
+
     config_path = root / ".hyperresearch" / "config.toml"
     hooks._set_render_state(profile, config_path if config_path.exists() else None)
     actions: list[str] = []
     installers: list[Callable[[], str | None]] = [
-        lambda: _install_entry_skill(root),
+        lambda: _install_entry_skill(root, hpr_path),
         lambda: _install_role_prompts(root, hpr_path),
         lambda: _install_custom_agents(root, hpr_path),
     ]
     if include_steps:
-        installers.insert(1, lambda: install_codex_step_skills(root))
+        installers.insert(
+            1,
+            lambda: install_codex_step_skills(
+                root,
+                hpr_path=hpr_path,
+                _preflight=False,
+            ),
+        )
     if include_project_hook:
         installers.append(lambda: _install_codex_hook(root, hpr_path))
     for installer in installers:
