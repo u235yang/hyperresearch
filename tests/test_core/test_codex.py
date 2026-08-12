@@ -282,6 +282,19 @@ def test_install_codex_merges_and_executes_session_start_hook(tmp_vault):
     assert "/opt/bin/hyperresearch search" in context
 
 
+def test_install_codex_uses_relative_sibling_hook_wrapper(tmp_vault):
+    install_codex(tmp_vault.root, hpr_path="./08-tools/scripts/hpr.sh")
+
+    hooks_path = tmp_vault.root / ".codex" / "hooks.json"
+    config = json.loads(hooks_path.read_text(encoding="utf-8"))
+    handler = config["hooks"]["SessionStart"][0]["hooks"][0]
+
+    assert handler["command"] == "./08-tools/scripts/hpr-hook.sh"
+    assert handler["commandWindows"] == ".\\08-tools\\scripts\\hpr-hook.sh"
+    assert str(tmp_vault.root) not in json.dumps(handler)
+    assert sys.executable not in json.dumps(handler)
+
+
 def test_install_codex_preserves_invalid_user_hook_config(tmp_vault):
     hooks_path = tmp_vault.root / ".codex" / "hooks.json"
     hooks_path.parent.mkdir(parents=True)

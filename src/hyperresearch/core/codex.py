@@ -686,8 +686,21 @@ def _install_codex_hook(root: Path, hpr_path: str) -> str | None:
         _CODEX_HOOK_SCRIPT_TEMPLATE.format(hpr_path=hpr_path),
     )
 
-    command = shlex.join([sys.executable, hook_path.as_posix()])
-    command_windows = subprocess.list2cmdline([sys.executable, str(hook_path)])
+    # A project-relative wrapper command is intentionally reusable for the
+    # hook itself. When the caller binds `hpr_path` to such a wrapper, invoke
+    # its sibling `-hook` wrapper so hooks do not bake the temporary venv or
+    # linked-worktree absolute path into versioned project configuration.
+    hook_command: str | None = None
+    hpr_parts = shlex.split(hpr_path, posix=True)
+    if len(hpr_parts) == 1 and hpr_parts[0].startswith("./") and hpr_parts[0].endswith("/hpr.sh"):
+        hook_command = f"{hpr_parts[0][:-3]}-hook.sh"
+
+    if hook_command is None:
+        command = shlex.join([sys.executable, hook_path.as_posix()])
+        command_windows = subprocess.list2cmdline([sys.executable, str(hook_path)])
+    else:
+        command = hook_command
+        command_windows = hook_command.replace("/", "\\")
     already_installed = any(
         isinstance(group, dict)
         and any(
